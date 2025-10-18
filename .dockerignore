@@ -1,0 +1,34 @@
+Dockerfile
+docker-compose.yml
+.git
+.gitignore
+.venv
+*.pyc
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.DS_Store
+.env
+.envrc
+.python-version
+
+# Notebook outputs
+*.ipynb
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
+share/python-wheels/
+
+# Local data stays on host (mounted via bind)
+data/
+
+# Other local tooling
+.idea/
+.vscode/
+.pixi/
+.pdm-build/
