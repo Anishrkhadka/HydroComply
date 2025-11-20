@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from src.compliance_checks import check_compliance
-from src.visualizations import plot_compliance_timeseries
+from src.visualisations import plot_compliance_timeseries, plot_compliance_by_attribute
 from src.app_services import (
     load_catalog_from_disk,
     normalise_catalog,
@@ -37,18 +37,26 @@ GOLD_DIR = DATA_DIR / "gold" / "water_quality" / "station"
 
 # Streamlit layout
 st.set_page_config(page_title="Water Quality Automation", layout="wide")
-st.title("Water Quality Compliance Automation")
+
+col1, col2 = st.columns([1, 4])
+with col1:
+    st.image("assets/logo.png")
+
+st.markdown("## Water Quality Compliance Dashboard")
 st.caption("Automate station downloads and downstream compliance checks.")
 
+
+# Two main tabs: Download and Compliance
 download_tab, compliance_tab = st.tabs(["Download", "Compliance"])
 
+# Download tab will focus on station selection and data download
 with download_tab:
-    st.subheader("Station Downloads")
+    st.subheader("Station Catalogue Downloads")
     st.write(
-        "Use the catalogue to pick a monitoring station with complete availability. "
-        "Downloaded readings are stored under `data/bronze/water_quality/station/` "
-        "and will not re-download if found locally."
+        "Click the refresh button to update the monitoring station catalogue. "
+        "After refreshing, you can download data from the listed monitoring stations."
     )
+
 
     refresh_catalog = st.button(
         "Refresh station catalogue",
@@ -70,19 +78,28 @@ with download_tab:
 
     valid_df = filter_valid_stations(catalog_df)
 
-    st.markdown(
-        f"- Cached stations: **{len(catalog_df)}**"
-        f"\n- Stations with complete availability windows: **{len(valid_df)}**"
-    )
+    with st.expander("Station Summary"):
+        st.markdown(
+            f"""
+            - Total cached stations: **{len(catalog_df)}**  
+            - Stations with required data : **{len(valid_df)}**
+            """
+        )
+
 
     if valid_df.empty:
         st.warning("No stations with both overall earliest and latest dates were found. Try refreshing.")
     else:
         indexed = valid_df.set_index("id", drop=False)
         station_ids = indexed.index.tolist()
-
+        
+        st.subheader("Station List")
+        st.write(
+            "Select a monitoring station from the catalogue to download water quality data."
+        )
+        
         selected_station_id = st.selectbox(
-            "Monitoring station",
+            "",
             station_ids,
             format_func=lambda station_id: format_station_label(indexed.loc[station_id]),
         )
@@ -93,10 +110,10 @@ with download_tab:
 
         status_cols = st.columns(3)
         status_cols[0].metric("Station ID", station_row["id"])
-        status_cols[1].metric("Start available", str(station_row["overallEarliestDate"]))
-        status_cols[2].metric("End available", str(station_row["overallLatestDate"]))
+        status_cols[1].metric("Earliest data available", str(station_row["overallEarliestDate"]))
+        status_cols[2].metric("Latest data available", str(station_row["overallLatestDate"]))
 
-        st.markdown(f"**Determinands:** {observed_props_str}")
+        st.markdown(f"**Data available :** {observed_props_str}")
 
         base_start = dt.date(2020, 1, 1)
         overall_earliest = station_row["overallEarliestDate"]
@@ -158,7 +175,7 @@ with download_tab:
                 ):
                     try:
                         readings_df = download_station_data(selected_station_id, start_date, end_date)
-                    except Exception as exc:  # noqa: BLE001 - surface to UI
+                    except Exception as exc: 
                         st.error(f"Download failed: {exc}")
                     else:
                         if readings_df.empty:
@@ -170,6 +187,7 @@ with download_tab:
                                 f"Saved {len(readings_df)} rows "
                                 f"to `{output_path}`."
                             )
+                            # Preprocess to silver
                             silver_path = preprocess_to_silver(selected_station_id, readings_df)
                             if silver_path:
                                 st.success(f"Silver dataset updated at `{silver_path}`.")
@@ -183,6 +201,7 @@ with download_tab:
                                 use_container_width=True,
                             )
 
+# Compliance tab will focus on running compliance checks on preprocessed data
 with compliance_tab:
     st.subheader("Compliance Checks")
     available_stations = list_processed_stations()
@@ -228,6 +247,7 @@ with compliance_tab:
 
                 run_button = st.button("Run compliance evaluation", type="primary")
 
+                # Compliance evaluation
                 if run_button:
                     cache.pop(selected_station, None)
                     with st.spinner("Running compliance checks..."):
@@ -240,38 +260,61 @@ with compliance_tab:
                             if compliance_df.empty:
                                 st.warning("No compliance results were produced for this station.")
                             else:
-                                drop_cols = [
-                                    col
-                                    for col in ["compliance_flag", "property_clean", "zscore", "date"]
-                                    if col in compliance_df.columns
-                                ]
-                                results = compliance_df.drop(columns=drop_cols).copy()
+              
+                                results = compliance_df.drop(columns=["compliance_flag", "property_clean", "zscore", "date"]).copy()
                                 results["Comments"] = pd.NA
 
+                                # Save compliance results to gold layer
                                 gold_path = persist_gold_results(selected_station, results)
+
+                                # Prepare Excel download
                                 buffer = io.BytesIO()
                                 results_for_excel = strip_timezone(results)
                                 with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
                                     results_for_excel.to_excel(writer, index=False, sheet_name="compliance")
                                 buffer.seek(0)
 
+                                # Generate yearly summary
+                                results["year"] = pd.to_datetime(results["datetime_utc"]).dt.year
+                                summary_df = (
+                                    results
+                                    .groupby(["year", "observed_property"], dropna=False)
+                                    .agg(
+                                        n_total=("compliance_status", "size"),
+                                        n_compliant=("compliance_status", lambda x: (x == "compliant").sum()),
+                                        n_non_compliant=("compliance_status", lambda x: (x == "non-compliant").sum()),
+                                        n_review=("compliance_status", lambda x: (x == "needs-review").sum()),
+                                        n_not_evaluated=("compliance_status", lambda x: (x == "not-evaluated").sum()),
+                                    )
+                                    .reset_index()
+                                )
+                                summary_df["compliant_%"] = (summary_df["n_compliant"] / summary_df["n_total"] * 100).round(1)
+
+                                # Save summary to gold as well
+                                summary_path = persist_gold_results(selected_station, summary_df, name="compliance_summary")
+                                results.drop(columns=["year"], inplace=True)
+
                                 cache[selected_station] = {
                                     "compliance_df": compliance_df,
                                     "results": results,
                                     "gold_path": str(gold_path),
                                     "excel_bytes": buffer.getvalue(),
+                                    "summary": summary_df,
                                 }
-                                st.success(f"Saved compliance results to `{gold_path}`.")
+                                st.success(f"Saved compliance results and summary to `{gold_path}` and  `{summary_path}`.")
 
                 cached = cache.get(selected_station)
+
                 if cached:
                     compliance_df = cached["compliance_df"]
+                    summary_df = cached["summary"]
                     results = cached["results"]
 
                     props = sorted(
                         p for p in compliance_df["observed_property"].dropna().unique()
                     )
-
+                    # Determinant-wise compliance chart
+                    st.markdown("### Compliance Per Determinant Over Time ")
                     if props:
                         selected_prop = st.selectbox(
                             "Determinant for time-series chart",
@@ -279,23 +322,26 @@ with compliance_tab:
                             index=0,
                             key=f"compliance_prop_{selected_station}",
                         )
-
-                        try:
-                            fig = plot_compliance_timeseries(
-                                compliance_df,
-                                station=selected_station,
-                                prop=selected_prop,
-                            )
-                        except ValueError as exc:
-                            st.warning(str(exc))
-                        else:
-                            st.plotly_chart(fig, use_container_width=True)
+                
+                        fig = plot_compliance_timeseries(
+                            compliance_df,
+                            station=selected_station,
+                            prop=selected_prop,
+                        )
+                        st.plotly_chart(fig, use_container_width=True)
                     else:
                         st.info("No determinands found to chart.")
+                    
+                    # Yearly compliance summary
+                    st.markdown("### Compliance percentage (Yearly) ")
+                    fig_2 = plot_compliance_by_attribute(summary_df, 
+                                                                title=f"Compliance percentage by determinand for station {selected_station}")
+                    st.plotly_chart(fig_2, use_container_width=True)
 
                     st.markdown("### Compliance preview")
                     st.dataframe(results.head(100), use_container_width=True)
 
+                    # User can load the 
                     st.download_button(
                         "Download results (Excel)",
                         data=cached["excel_bytes"],

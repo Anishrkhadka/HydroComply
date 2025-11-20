@@ -1,6 +1,9 @@
+"""src/compliance_check.py  
+Contains functions used for water quality compliance checks."""
+
 import numpy as np
 import pandas as pd
-from typing import Dict, Callable, Iterable, Literal, Tuple
+from tqdm import tqdm
 
 # Rules - normalised to lowercase determinand names
 def default_compliance_rules():
@@ -33,168 +36,80 @@ def _clean_prop(s):
     )
 
 
-# Main 
-# def check_compliance(
-#     dq_df,
-#     *,
-#     evaluate_when= ("valid",),  # DQ states considered evaluable
-#     anomaly_policy= "review",
-#     missing_policy= "not_evaluated",
-#     sparse_policy= "review",
-#     property_col = "observed_property",
-#     value_col= "value",
-#     dq_col= "dq_status"):
-#     """
-#     Per-determinand + overall compliance checks.
-
-#     Parameters
-#     ----------
-#     dq_df : DataFrame
-#         Output of tag_data_quality(...). Must include datetime_utc, station_notation,
-#         observed_property, value, dq_status. (Unit is optional but useful.)
-#     evaluate_when : iterable of DQ states
-#         DQ states that are eligible for compliance evaluation (default: only 'valid').
-#     anomaly_policy : {'review','fail','ignore'}
-#         How to treat rows with dq_status == 'anomaly'.
-#     missing_policy : {'not_evaluated','fail'}
-#         How to treat rows with dq_status == 'missing'.
-#     sparse_policy : {'review','not_evaluated','fail','treat_as_valid'}
-#         How to treat rows with dq_status == 'sparse'.
-#         - 'treat_as_valid' evaluates against rules despite being sparse.
-#     Returns
-#     -------
-#     (df_with_compliance, overall_df)
-#       df_with_compliance : original rows + compliance_flag + compliance_status
-#       overall_df : per (station_notation, datetime_utc) overall flag & status
-#     """
-   
-#     rules = default_compliance_rules()
-#     df = dq_df.copy()
-
-#     df["property_clean"] = _clean_prop(df[property_col])
-#     # Start with NaN (not-evaluated)
-#     flag = pd.Series(np.nan, index=df.index, dtype=object)
-
-#     # Policy handling for non-evaluable DQ states
-#     dq = df[dq_col].astype(str).str.lower()
-
-#     # missing
-#     if missing_policy == "fail":
-#         flag[dq == "missing"] = False
-#     # else leave as NaN (not-evaluated)
-
-#     # anomaly
-#     if anomaly_policy == "fail":
-#         flag[dq == "anomaly"] = False
-#     elif anomaly_policy == "review":
-#         flag[dq == "anomaly"] = "needs-review"
-#     # 'ignore' --> we will evaluate via rules below
-
-#     # sparse
-#     if sparse_policy == "fail":
-#         flag[dq == "sparse"] = False
-#     elif sparse_policy == "review":
-#         flag[dq == "sparse"] = "needs-review"
-#     elif sparse_policy == "not_evaluated":
-#         # leave as NaN
-#         pass
-    
-#     # Evaluate rules where permitted
-#     evaluable_states = set(evaluate_when)
-#     can_eval = dq.isin(evaluable_states) | (dq.eq("anomaly") & (anomaly_policy == "ignore")) | (dq.eq("sparse") & (sparse_policy == "treat_as_valid"))
-
-#     for name, rule in rules.items():
-#         mask_prop = df["property_clean"].eq(name)
-#         idx = df.index[mask_prop & can_eval]
-#         if len(idx):
-#             try:
-#                 res = rule(df.loc[idx, value_col])
-#                 # Ensure boolean result aligned to idx
-#                 flag.loc[idx] = pd.Series(res.values, index=idx).astype(bool)
-#             except Exception:
-#                 # If rule blows up (e.g., wrong unit), mark for review
-#                 flag.loc[idx] = "needs-review"
-
-#     df["compliance_flag"] = flag
-#     df["compliance_status"] = _status_from_flag(df["compliance_flag"])
-
-
-#     return df
-
 def check_compliance(
     dq_df,
     *,
-    evaluate_when= ("valid",),
-    anomaly_policy= "review",
-    missing_policy= "not_evaluated",
-    sparse_policy= "review",
-    property_col = "observed_property",
-    value_col= "value",
-    dq_col= "dq_status" ):
+    evaluate_when=("valid",),         # DQ states considered evaluable
+    anomaly_policy="review",          # {'review','fail','ignore'}
+    missing_policy="not_evaluated",   # {'not_evaluated','fail'}
+    sparse_policy="review",           # {'review','not_evaluated','fail','treat_as_valid'}
+    property_col="observed_property",
+    value_col="value",
+    dq_col="dq_status",
+):
     """
-    Per-determinand + overall compliance checks.
+    Run per-determinand compliance checks based on data quality and policy settings.
 
-    Parameters
-    ----------
-    dq_df : DataFrame
-        Output of tag_data_quality(...). Must include datetime_utc, station_notation,
-        observed_property, value, dq_status. (Unit is optional but useful.)
-    evaluate_when : iterable of DQ states
-        DQ states that are eligible for compliance evaluation (default: only 'valid').
-    anomaly_policy : {'review','fail','ignore'}
-        How to treat rows with dq_status == 'anomaly'.
-    missing_policy : {'not_evaluated','fail'}
-        How to treat rows with dq_status == 'missing'.
+    evaluate_when : DQ states eligible for compliance evaluation (default: only 'valid').
+    anomaly_policy : {'review','fail','ignore'} - How to handle dq_status == 'anomaly'.
+    missing_policy : {'not_evaluated','fail'} - How to handle dq_status == 'missing'.
     sparse_policy : {'review','not_evaluated','fail','treat_as_valid'}
-        How to treat rows with dq_status == 'sparse'.
-        - 'treat_as_valid' evaluates against rules despite being sparse.
-    Returns
-    -------
-    (df_with_compliance, overall_df)
-      df_with_compliance : original rows + compliance_flag + compliance_status
-      overall_df : per (station_notation, datetime_utc) overall flag & status
+        How to handle dq_status == 'sparse'.
+        - 'treat_as_valid' evaluates sparse rows as if they were valid.
+
     """
 
+    # Load rules and prepare data
     rules = default_compliance_rules()
     df = dq_df.copy()
     df["property_clean"] = _clean_prop(df[property_col])
 
-    dq = df[dq_col].astype(str).str.lower()
-    is_missing = dq.eq("missing")
-    is_anom    = dq.eq("anomaly")
-    is_sparse  = dq.eq("sparse")
+    dq_state = df[dq_col].astype(str).str.lower()
+    is_missing = dq_state.eq("missing")
+    is_anomaly = dq_state.eq("anomaly")
+    is_sparse  = dq_state.eq("sparse")
 
-    flag = pd.Series(np.nan, index=df.index, dtype=object)
+    # Start as NaN = not evaluated
+    compliance_flag = pd.Series(np.nan, index=df.index, dtype=object)
 
+    # Apply DQ policies before running rules
     if missing_policy == "fail":
-        flag[is_missing] = False
+        compliance_flag[is_missing] = False
 
     if anomaly_policy == "fail":
-        flag[is_anom] = False
+        compliance_flag[is_anomaly] = False
     elif anomaly_policy == "review":
-        flag[is_anom] = "needs-review"
+        compliance_flag[is_anomaly] = "needs-review"
 
     if sparse_policy == "fail":
-        flag[is_sparse] = False
+        compliance_flag[is_sparse] = False
     elif sparse_policy == "review":
-        flag[is_sparse] = "needs-review"
+        compliance_flag[is_sparse] = "needs-review"
     # 'not_evaluated' leaves NaN; 'treat_as_valid' handled below
 
-    can_eval = (
-        dq.isin(set(evaluate_when))
-        | (is_anom   & (anomaly_policy == "ignore"))
-        | (is_sparse & (sparse_policy  == "treat_as_valid"))
+    # Identify rows eligible for rule evaluation
+    can_evaluate = (
+        dq_state.isin(set(evaluate_when))
+        | (is_anomaly & (anomaly_policy == "ignore"))
+        | (is_sparse  & (sparse_policy  == "treat_as_valid"))
     )
 
-    for name, rule in rules.items():
-        idx = df.index[df["property_clean"].eq(name) & can_eval & flag.isna()]
-        if len(idx):
-            try:
-                res = rule(df.loc[idx, value_col])
-                flag.loc[idx] = pd.Series(res.values, index=idx).astype(bool)
-            except Exception:
-                flag.loc[idx] = "needs-review"
+    # Apply each rule to its determinand
+    for name, rule in tqdm(rules.items(), desc="Checking compliance rules", unit="rule"):
+        idx = df.index[
+            (df["property_clean"].eq(name)) & can_evaluate & compliance_flag.isna()
+        ]
+        if len(idx) == 0:
+            continue
+        try:
+            result = rule(df.loc[idx, value_col])
+            compliance_flag.loc[idx] = pd.Series(result, index=idx).astype(bool)
+        except Exception:
+            # Any unexpected issue goes to review
+            compliance_flag.loc[idx] = "needs-review"
 
-    df["compliance_flag"] = flag.astype("object")
+    # Assign results
+    df["compliance_flag"] = compliance_flag.astype("object")
     df["compliance_status"] = _status_from_flag(df["compliance_flag"])
+
     return df

@@ -1,10 +1,19 @@
-"""Lightweight helpers for discovering hydrology monitoring stations."""
+"""src/station_catalog.py  
+Handles functions for identifying required stations with relevant data (WATER_QUALITY_PROPERTIES) for the compliance check project.  
+Generates a metadata table with station information under the data/meta layer."""
 
-# from __future__ import annotations
+
 import datetime as dt
 import requests
 
 from src.config import HYDROLOGY_BASE, STATION_BASE, WATER_QUALITY_PROPERTIES
+
+def _intervals_overlap(opened,closed,start,end):
+    # if opened is none we assume, station has always been open 
+    opened = opened or dt.date.min
+    # if closed is none, we assume is open
+    closed = closed or dt.date.max
+    return not (closed < start or opened > end)
 
 
 def _parse_date(value):
@@ -21,6 +30,7 @@ def _parse_timestamp(value):
         return None
     try:
         if "T" in value:
+            # convert utc (Z) to python format. 
             cleaned = value.replace("Z", "+00:00")
             return dt.datetime.fromisoformat(cleaned).date()
         return dt.date.fromisoformat(value)
@@ -28,174 +38,217 @@ def _parse_timestamp(value):
         return None
 
 
-def _intervals_overlap(opened,closed,start,end):
-    opened = opened or dt.date.min
-    closed = closed or dt.date.max
-    return not (closed < start or opened > end)
 
+def _measure_reading_boundary(session, measure_id, boundary):
+    """
+    Fetch either the earliest or latest reading timestamp for a given measure.
 
-def _measure_reading_boundary(session,measure_id,boundary):
+    Arguments:
+      session   – requests.Session() instance
+      measure_id – full measure URL or ID
+      boundary  – either "earliest" or "latest"
+
+    Returns:
+      datetime.date or None if unavailable.
+    """
     url = f"{measure_id}/readings.json"
+
     try:
         response = session.get(url, params={boundary: ""}, timeout=30)
         response.raise_for_status()
     except requests.RequestException:
         return None
 
-    items = response.json().get("items", [])
-    if not items:
+    readings = response.json().get("items") or []
+    if not readings:
         return None
 
-    dates = [
-        _parse_timestamp(item.get("dateTime") or item.get("date"))
-        for item in items
-    ]
-    dates = [d for d in dates if d]
+    # Extract valid datetime objects from readings
+    dates = []
+    for item in readings:
+        raw_time = item.get("dateTime") or item.get("date")
+        parsed = _parse_timestamp(raw_time)
+        if parsed:
+            dates.append(parsed)
+
     if not dates:
         return None
 
+    # Return the appropriate boundary
     return min(dates) if boundary == "earliest" else max(dates)
 
 
-def _station_availability(session,station_id,required):
+def _station_availability(session, station_id, required):
+    """
+    For a given station:
+      - fetch all measures
+      - group them by required observed property
+      - for each property, find the earliest and latest reading dates (across its measures)
+      - also return overall earliest/latest across all required properties
 
+    Returns: (availability_dict, overall_earliest_iso_or_None, overall_latest_iso_or_None)
+    """
     measures_url = f"{HYDROLOGY_BASE}/id/stations/{station_id}/measures.json"
+
+    # Fetch measures (single page, up to 1000 as per original behaviour)
     try:
-        response = session.get(measures_url, params={"_limit": 1000}, timeout=30)
-        response.raise_for_status()
+        resp = session.get(measures_url, params={"_limit": 1000}, timeout=30)
+        resp.raise_for_status()
     except requests.RequestException:
         return {}, None, None
 
-    measures = response.json().get("items", [])
+    measures = resp.json().get("items", []) or []
+
+    # Prepare buckets only for required properties
     by_property = {prop: [] for prop in required}
 
-    for measure in measures:
-        observed = measure.get("observedProperty")
+    # Group measure IDs by observed property slug
+    for m in measures:
+        observed = m.get("observedProperty")
         if not isinstance(observed, dict):
             continue
-        observed_id = observed.get("@id")
-        if not observed_id:
-            continue
-        slug = observed_id.rsplit("/", 1)[-1]
-        if slug in by_property and measure.get("@id"):
-            by_property[slug].append(measure["@id"])
+
+        observed_id = observed.get("@id") or ""
+        slug = observed_id.rsplit("/", 1)[-1] if observed_id else None
+        measure_id = m.get("@id")
+
+        if slug in by_property and measure_id:
+            by_property[slug].append(measure_id)
 
     availability = {}
-    prop_earliest= []
-    prop_latest = []
+    overall_min = None  
+    overall_max = None  
 
+    # For each required property, find min/max across its measures
     for prop, measure_ids in by_property.items():
-        earliest_dates= []
-        latest_dates= []
-        for measure_id in measure_ids:
+        prop_min = None  # earliest date for this property
+        prop_max = None  # latest date for this property
+
+        # dedupe measure IDs to avoid redundant boundary calls
+        for measure_id in set(measure_ids):
             earliest = _measure_reading_boundary(session, measure_id, "earliest")
             latest = _measure_reading_boundary(session, measure_id, "latest")
+
             if earliest and latest:
-                earliest_dates.append(earliest)
-                latest_dates.append(latest)
+                if prop_min is None or earliest < prop_min:
+                    prop_min = earliest
+                if prop_max is None or latest > prop_max:
+                    prop_max = latest
 
-        if earliest_dates and latest_dates:
-            prop_earliest.append(min(earliest_dates))
-            prop_latest.append(max(latest_dates))
+        if prop_min and prop_max:
             availability[prop] = {
-                "earliest": min(earliest_dates).isoformat(),
-                "latest": max(latest_dates).isoformat(),
+                "earliest": prop_min.isoformat(),
+                "latest": prop_max.isoformat(),
             }
+            # Track overall range
+            if overall_min is None or prop_min < overall_min:
+                overall_min = prop_min
+            if overall_max is None or prop_max > overall_max:
+                overall_max = prop_max
         else:
-            availability[prop] = {
-                "earliest": None,
-                "latest": None,
-            }
+            availability[prop] = {"earliest": None, "latest": None}
 
-    overall_earliest = min(prop_earliest).isoformat() if prop_earliest else None
-    overall_latest = max(prop_latest).isoformat() if prop_latest else None
+    overall_earliest = overall_min.isoformat() if overall_min else None
+    overall_latest = overall_max.isoformat() if overall_max else None
 
     return availability, overall_earliest, overall_latest
 
 
 def fetch_full_water_quality_stations(
-    limit_per_page= 5000,
-    start_date= "2020-01-01",
-    end_date= "2025-12-31",
-    required_properties= WATER_QUALITY_PROPERTIES):
+    limit_per_page=5000,
+    start_date="2020-01-01",
+    end_date="2025-12-31",
+    required_properties=WATER_QUALITY_PROPERTIES,
+):
     """
-    Return monitoring stations that publish every determinand in `required_properties`
-    and whose published operating window overlaps the supplied date range.
+    Return monitoring stations that:
+      - publish every determinand listed in required_properties
+      - were operating at any point within the given date range
+      - are not closed
 
-    Each station entry is enriched with observed data availability inferred from the
-    API's earliest/latest measure endpoints (per determinand and overall).
+    Each station is enriched with availability data (earliest/latest measurements).
     """
+
+    # Validate input dates
     try:
         start = dt.date.fromisoformat(start_date)
         end = dt.date.fromisoformat(end_date)
-    except ValueError as exc:
-        raise ValueError("start_date and end_date must be YYYY-MM-DD") from exc
-    if start > end:
-        raise ValueError("start_date is after end_date")
+    except ValueError as e:
+        raise ValueError("start_date and end_date must be in YYYY-MM-DD format") from e
 
+    if start > end:
+        raise ValueError("start_date cannot be after end_date")
+
+    # Setup
     required = set(required_properties)
-    seen = set()
-    results = []
+    seen_ids = set()
+    stations_list = []
     offset = 0
 
-    with requests.Session() as session:
-        required_params = [("observedProperty", prop) for prop in sorted(required)]
+    # Build shared query parameters
+    static_params = [
+        ("_limit", limit_per_page),
+        ("_projection", "notation,label,observedProperty,dateOpened,dateClosed,status"),
+    ]
+    property_params = [("observedProperty", p) for p in sorted(required)]
 
+    # Fetch pages until none remain
+    with requests.Session() as session:
         while True:
-            params = [
-                ("_limit", limit_per_page),
-                ("_offset", offset),
-                ("_projection", "notation,label,observedProperty,dateOpened,dateClosed,status"),
-            ] + required_params
+            params = static_params + property_params + [("_offset", offset)]
 
             try:
                 response = session.get(STATION_BASE, params=params, timeout=30)
                 response.raise_for_status()
-            except requests.HTTPError as exc:
-                if exc.response is not None and exc.response.status_code in (403, 429):
+            except requests.HTTPError as e:
+                # Stop gracefully if rate-limited or forbidden
+                if e.response is not None and e.response.status_code in (403, 429):
                     break
                 raise
 
-            stations = response.json().get("items", [])
-            if not stations:
+            items = response.json().get("items", [])
+            if not items:
                 break
 
-            for station in stations:
+            for station in items:
+                # Check 1: required determinands 
                 observed = {
-                    prop.get("@id", "").rsplit("/", 1)[-1]
-                    for prop in station.get("observedProperty", [])
-                    if isinstance(prop, dict)
+                    p.get("@id", "").rsplit("/", 1)[-1]
+                    for p in (station.get("observedProperty") or [])
+                    if isinstance(p, dict)
                 }
                 if not required.issubset(observed):
                     continue
 
+                # Check 2: operating dates overlap
                 opened = _parse_date(station.get("dateOpened"))
                 closed = _parse_date(station.get("dateClosed"))
                 if not _intervals_overlap(opened, closed, start, end):
                     continue
 
+                # Check 3: ensure not closed
                 statuses = station.get("status") or []
-                is_closed = any(
-                    isinstance(status, dict)
-                    and status.get("@id", "").endswith("statusClosed")
-                    for status in statuses
+                closed_flag = any(
+                    isinstance(s, dict) and s.get("@id", "").endswith("statusClosed")
+                    for s in statuses
                 )
                 if closed and closed < dt.date.today():
-                    is_closed = True
-                if is_closed:
+                    closed_flag = True
+                if closed_flag:
                     continue
 
+                # Avoid duplicates
                 station_id = station.get("notation") or station.get("@id")
-                if not station_id or station_id in seen:
+                if not station_id or station_id in seen_ids:
                     continue
 
-                availability, overall_earliest, overall_latest = _station_availability(
-                    session,
-                    station_id,
-                    required,
+                #Fetch availability info
+                availability, earliest, latest = _station_availability(
+                    session, station_id, required
                 )
 
-                results.append(
+                #Add to results
+                stations_list.append(
                     {
                         "id": station_id,
                         "label": station.get("label"),
@@ -203,13 +256,12 @@ def fetch_full_water_quality_stations(
                         "dateOpened": station.get("dateOpened"),
                         "dateClosed": station.get("dateClosed"),
                         "availability": availability,
-                        "overallEarliest": overall_earliest,
-                        "overallLatest": overall_latest,
+                        "overallEarliest": earliest,
+                        "overallLatest": latest,
                     }
                 )
-                seen.add(station_id)
+                seen_ids.add(station_id)
 
             offset += limit_per_page
 
-    return results
-
+    return stations_list

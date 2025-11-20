@@ -1,4 +1,6 @@
-"""Streamlit UI for automating water-quality data downloads and compliance checks."""
+"""src/app_service.py  
+Helper module used by streamlit_app.py to support the GUI interface."""
+
 
 from __future__ import annotations
 
@@ -9,23 +11,21 @@ import pandas as pd
 from src.station_catalog import fetch_full_water_quality_stations
 from src.water_quality import (
     build_hourly_grid,
-    fetch_station_readings_simple,
+    fetch_station_readings,
     save_station_list,
-    tag_data_quality,
+    data_quality_check_and_label,
 )
 
 
 # Paths & constants
 DATA_DIR = Path("data")
 META_DIR = DATA_DIR / "meta"
-CATALOG_CSV = META_DIR / "stations_water_quality.csv"
 CATALOG_PARQUET = META_DIR / "stations_water_quality.parquet"
 BRONZE_DIR = DATA_DIR / "bronze" / "water_quality" / "station"
 SILVER_DIR = DATA_DIR / "silver" / "water_quality" / "station"
 GOLD_DIR = DATA_DIR / "gold" / "water_quality" / "station"
 
 # Helpers
-
 def _parse_list_like(value):
     """Best-effort conversion of list-like strings to Python lists."""
     if isinstance(value, list):
@@ -69,8 +69,6 @@ def load_catalog_from_disk():
     """Read the cached station catalogue if available."""
     if CATALOG_PARQUET.exists():
         return pd.read_parquet(CATALOG_PARQUET)
-    if CATALOG_CSV.exists():
-        return pd.read_csv(CATALOG_CSV)
     return pd.DataFrame()
 
 
@@ -106,7 +104,7 @@ def preprocess_to_silver(station_id, raw_df):
 
     hourly = build_hourly_grid(raw_df)
   
-    dq_df = tag_data_quality(hourly)
+    dq_df = data_quality_check_and_label(hourly)
     dq_df.to_parquet(silver_path, index=False)
     return silver_path
 
@@ -132,10 +130,10 @@ def load_silver_dataset(station_id):
     return pd.read_parquet(silver_path)
 
 
-def persist_gold_results(station_id, results):
+def persist_gold_results(station_id, results, name="compliance_results"):
     """Persist compliance results to the gold layer."""
     GOLD_DIR.mkdir(parents=True, exist_ok=True)
-    gold_path = GOLD_DIR / f"{station_id}_compliance_results.parquet"
+    gold_path = GOLD_DIR / f"{station_id}_{name}.parquet"
     results.to_parquet(gold_path, index=False)
     return gold_path
 
@@ -168,7 +166,7 @@ def download_station_data(
     end_date,
 ):
     """Fetch readings for a station within the inclusive date range."""
-    return fetch_station_readings_simple(
+    return fetch_station_readings(
         station_notation=station_id,
         start_date=start_date.isoformat(),
         end_date=end_date.isoformat(),
