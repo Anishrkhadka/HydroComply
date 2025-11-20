@@ -36,13 +36,13 @@ GOLD_DIR = DATA_DIR / "gold" / "water_quality" / "station"
 
 
 # Streamlit layout
-st.set_page_config(page_title="Water Quality Automation", layout="wide")
+st.set_page_config(page_title="HydroComply", layout="wide")
 
 col1, col2 = st.columns([1, 4])
 with col1:
-    st.image("assets/logo.png")
+    st.image("assets/logo.svg")
 
-st.markdown("## Water Quality Compliance Dashboard")
+# st.markdown("## HydroComply")
 st.caption("Automate station downloads and downstream compliance checks.")
 
 

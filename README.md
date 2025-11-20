@@ -1,4 +1,5 @@
-# Water Quality Compliance Check
+![Logo](assets/logo.svg)
+
 
 This project automates end-to-end water quality compliance checks using data from the UK Environment Agency Hydrology API (`environment.data.gov.uk`).  
 Compliance is evaluated against the following criteria:
@@ -10,6 +11,8 @@ Compliance is evaluated against the following criteria:
 | Ammonium           | mg/L | < 0.5                      |
 | Turbidity          | NTU  | < 25                       |
 | Temperature        | °C   | < 20                       |
+
+![Demo](assets/demo.gif)
 
 The project follows a four-step workflow and uses a medallion data architecture (bronze, silver, and gold layers) for data storage and processing.
 
